@@ -914,17 +914,7 @@ jobs:
           ref: main
           fetch-depth: 0
           token: ${{ steps.app_token.outputs.token }}
-          persist-credentials: true
-
-      - id: app_bot
-        name: Resolve GitHub App bot identity
-        env:
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
-        run: |
-          user_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
-          echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
-          echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+          persist-credentials: false
 
       - name: Setup Vite+
         uses: voidzero-dev/setup-vp@v1
@@ -954,19 +944,30 @@ jobs:
         if: steps.update_versions.outputs.changed == 'true'
         shell: bash
         env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
-          if git diff --quiet -- apps/server/package.json apps/desktop/package.json apps/web/package.json packages/contracts/package.json pnpm-lock.yaml; then
+          set -euo pipefail
+          paths=(apps/server/package.json apps/desktop/package.json apps/web/package.json packages/contracts/package.json pnpm-lock.yaml)
+          if git diff --quiet -- "${paths[@]}"; then
             echo "No version changes to commit."
             exit 0
           fi
 
-          git config user.name "${{ steps.app_bot.outputs.name }}"
-          git config user.email "${{ steps.app_bot.outputs.email }}"
-
-          git add apps/server/package.json apps/desktop/package.json apps/web/package.json packages/contracts/package.json pnpm-lock.yaml
-          git commit -m "chore(release): prepare $RELEASE_TAG"
-          git push origin HEAD:main
+          for path in "${paths[@]}"; do
+            jq -n --arg path "$path" --rawfile contents "$path" '{path: $path, contents: ($contents | @base64)}'
+          done | jq -s --arg repository "$GITHUB_REPOSITORY" --arg head "$(git rev-parse HEAD)" \
+            --arg headline "chore(release): prepare $RELEASE_TAG" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid } } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repository, branchName: "main"},
+                expectedHeadOid: $head,
+                message: {headline: $headline},
+                fileChanges: {additions: .}
+              }}
+            }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit | select(.signature.isValid) | .oid' \
+            | grep -E '^[0-9a-f]{40}$'
 
   announce_discord:
     name: Announce release on Discord
